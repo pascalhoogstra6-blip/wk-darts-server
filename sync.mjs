@@ -9,7 +9,7 @@ import sharp from 'sharp';
 import { createHash } from 'node:crypto';
 import { loadShared } from './shared.mjs';
 
-const SHARDS = 32;                                      // ±30 deelnemers per bundel bij 1000 man
+const SHARDS = 8;                                       // ±125 deelnemers per bundel bij 1000 man (minder leesbeurten per aftrap)
 const HEARTBEAT_MS = 60 * 60 * 1000;                    // zonder wijzigingen 1× per uur een teken van leven
 const hash = (o) => createHash('sha1').update(JSON.stringify(o)).digest('base64url').slice(0, 10);
 const ROUNDS_PER_RUN = Number(process.env.ROUNDS || 4); // 4 rondes × 60 s ≈ 4 min
@@ -107,19 +107,18 @@ async function syncMatches() {
 }
 
 // ---- Stap 2: begonnen wedstrijden vastzetten ----
+// Alleen de server bepaalt wat dicht is, op zijn eigen klok (id's die iemand anders toevoegde tellen niet).
 async function syncLocked(list) {
   const now = Date.now();
-  const want = list.filter((m) => isLocked(m, now)).map((m) => m.id);
+  const want = list.filter((m) => isLocked(m, now)).map((m) => m.id).sort();
   const snap = await lockRef.get();
-  const have = new Set(snap.exists ? snap.data().ids || [] : []);
-  const missing = want.filter((id) => !have.has(id));
-  const all = [...have, ...missing];
-  if (missing.length) {
-    await lockRef.set({ ids: all });
-    await pubRef.set({ locked: all }, { merge: true });
-    log('vastgezet:', missing.length);
+  const have = (snap.exists ? snap.data().ids || [] : []).slice().sort();
+  if (JSON.stringify(have) !== JSON.stringify(want)) {
+    await lockRef.set({ ids: want });
+    await pubRef.set({ locked: want }, { merge: true });
+    log('vastgezet:', want.length, '(was', have.length + ')');
   }
-  return new Set(all);
+  return new Set(want);
 }
 
 // ---- Stap 3: deelnemers bundelen ----
@@ -150,7 +149,17 @@ function buildShard(uids, users, preds, lockedIds, bonusOpen) {
     const g = {};
     for (const [rk, id] of Object.entries(p.golden || {})) if (id && lockedSet.has(id)) g[rk] = id;
     if (Object.keys(g).length) sh.g[uid] = g;
-    if (!bonusOpen && p.bonus && Object.keys(p.bonus).length) sh.b[uid] = p.bonus;
+    if (!bonusOpen && p.bonus && typeof p.bonus === 'object') {
+      // Alleen de vier bonusvragen, kort (een te groot document zou alle bundels blokkeren)
+      const b = {};
+      for (const k of ['champion', 'runnerUp', 'most180', 'total180', 'highestAvg', 'bestDutch', 'highestCheckout', 'nineDarters']) {
+        const v = p.bonus[k];
+        if (typeof v === 'string' && v) b[k] = v.slice(0, 60);
+        else if (typeof v === 'number' && Number.isFinite(v)) b[k] = v;
+        else if (typeof v === 'boolean') b[k] = v;
+      }
+      if (Object.keys(b).length) sh.b[uid] = b;
+    }
   }
   return sh;
 }
@@ -159,7 +168,7 @@ async function syncShards(list, locked) {
   const firstStart = Math.min(...list.map(startMs));
   const bonusOpen = !(now >= firstStart);
   const st = (await stateRef.get()).data() || {};
-  const lockSig = String(locked.size) + ':' + (bonusOpen ? 0 : 1);
+  const lockSig = String(locked.size) + ':' + (bonusOpen ? 0 : 1) + ':' + SHARDS;
   const full = !st.lastFull || st.lockSig !== lockSig || now - st.lastFull > FULL_EVERY_MS;
   const since = st.lastScan ? st.lastScan : Timestamp.fromMillis(0);
   const scanStart = Timestamp.now();
@@ -193,6 +202,8 @@ async function syncShards(list, locked) {
   if (full) for (let i = 0; i < SHARDS; i++) groups['s' + i] ||= [];
   const pub = (await pubRef.get()).data() || {};
   const ver = { ...(pub.shardVer || {}) };
+  // Bundels buiten de huidige indeling (bijv. na 32 → 8) niet meer laten lezen
+  if (full) for (const k of Object.keys(ver)) { const mm = /^[sf](\d+)$/.exec(k); if (mm && Number(mm[1]) >= SHARDS) delete ver[k]; }
   const b = db.batch();
   let n = 0;
   for (const [k, uids] of Object.entries(groups)) {
@@ -207,22 +218,28 @@ async function syncShards(list, locked) {
     const fh = hash(ph);
     if (ver[fk] !== fh) { b.set(db.doc('public/' + fk), { p: ph }); ver[fk] = fh; n++; }
   }
-  if (n) b.set(pubRef, { shardVer: ver }, { merge: true });
+  const pruned = Object.keys(pub.shardVer || {}).some((k) => !(k in ver));
+  if (pruned) b.update(pubRef, { shardVer: ver });
+  else if (n) b.set(pubRef, { shardVer: ver }, { merge: true });
   b.set(stateRef, { lastScan: scanStart, ...(full ? { lastFull: now, lockSig } : {}) }, { merge: true });
   await b.commit();
   log(full ? 'volledig opgebouwd:' : 'profielen bijgewerkt:', uidsAll.length, 'deelnemers,', n, 'bundels vernieuwd');
 }
 
 // ---- Hoofdlus ----
+let lastErr = null;
 for (let i = 0; i < ROUNDS_PER_RUN; i++) {
   const t0 = Date.now();
   try {
     const list = await syncMatches();
     const locked = await syncLocked(list);
     await syncShards(list, locked);
+    lastErr = null;
   } catch (e) {
     console.error('fout:', e.message || e);
-    try { await pubRef.set({ err: String(e.message || e).slice(0, 200), errAt: Date.now() }, { merge: true }); } catch {}
+    // Alleen schrijven als de fout anders is (elke schrijfactie kost alle open apps een leesbeurt)
+    const msg = String(e.message || e).slice(0, 200);
+    if (msg !== lastErr) { lastErr = msg; try { await pubRef.set({ err: msg, errAt: Date.now() }, { merge: true }); } catch {} }
   }
   if (i < ROUNDS_PER_RUN - 1) await sleep(Math.max(0, 60000 - (Date.now() - t0)));
 }
