@@ -3,6 +3,9 @@ on:
   schedule:
     - cron: '*/10 * * * *'
   workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
 concurrency:
   group: sync
   cancel-in-progress: false
@@ -20,3 +23,13 @@ jobs:
         env:
           ROUNDS: 25
           FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      # Ketting: start zelf de volgende run (werkt ook als het schema van GitHub hapert).
+      # Stopt vanzelf na het toernooi. Handmatig stoppen: Actions -> WK Darts sync -> ... -> Disable workflow.
+      - name: Volgende run starten
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%Y%m%d)" -lt 20270106 ]; then
+            gh workflow run sync.yml --ref main --repo "$GITHUB_REPOSITORY"
+          fi
