@@ -13,7 +13,8 @@ const SHARDS = 8;                                       // ±125 deelnemers per 
 const HEARTBEAT_MS = 60 * 60 * 1000;                    // zonder wijzigingen 1× per uur een teken van leven
 const hash = (o) => createHash('sha1').update(JSON.stringify(o)).digest('base64url').slice(0, 10);
 const ROUNDS_PER_RUN = Number(process.env.ROUNDS || 4); // 4 rondes × 60 s ≈ 4 min
-const FULL_EVERY_MS = 6 * 60 * 60 * 1000;               // veiligheidsnet: alles opnieuw opbouwen
+const FULL_EVERY_MS = 6 * 60 * 60 * 1000;
+const BONUS_DEADLINE = Date.UTC(2026, 11, 11, 19);      // zelfde vaste tijd als bonusOpen() in de regels (20:00 NL)               // veiligheidsnet: alles opnieuw opbouwen
 
 const sa = JSON.parse(process.env.FIREBASE_SA || '{}');
 if (!sa.project_id) throw new Error('Secret FIREBASE_SA ontbreekt of is ongeldig.');
@@ -43,7 +44,7 @@ function norm(id, d) {
 
 async function fetchWiki() {
   const url = 'https://en.wikipedia.org/w/api.php?action=parse&format=json&formatversion=2&prop=wikitext&page=' + encodeURIComponent(api.WIKI_PAGE);
-  const r = await fetch(url, { headers: { 'User-Agent': 'wk-darts-poule-sync/1.0 (hobbyproject)' } });
+  const r = await fetch(url, { headers: { 'User-Agent': 'wk-darts-poule-sync/1.0 (hobbyproject)' }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error('Wikipedia gaf ' + r.status);
   const j = await r.json();
   if (!j.parse) throw new Error('Pagina niet gevonden');
@@ -110,9 +111,11 @@ async function syncMatches() {
 // Alleen de server bepaalt wat dicht is, op zijn eigen klok (id's die iemand anders toevoegde tellen niet).
 async function syncLocked(list) {
   const now = Date.now();
-  const want = list.filter((m) => isLocked(m, now)).map((m) => m.id).sort();
   const snap = await lockRef.get();
   const have = (snap.exists ? snap.data().ids || [] : []).slice().sort();
+  // Wat eenmaal dicht is, blijft dicht (ook als iemand op Wikipedia een tijd verschuift)
+  const ids = new Set(list.map((m) => m.id));
+  const want = [...new Set([...have.filter((id) => ids.has(id)), ...list.filter((m) => isLocked(m, now)).map((m) => m.id)])].sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) {
     await lockRef.set({ ids: want });
     await pubRef.set({ locked: want }, { merge: true });
@@ -165,8 +168,7 @@ function buildShard(uids, users, preds, lockedIds, bonusOpen) {
 }
 async function syncShards(list, locked) {
   const now = Date.now();
-  const firstStart = Math.min(...list.map(startMs));
-  const bonusOpen = !(now >= firstStart);
+  const bonusOpen = now < BONUS_DEADLINE;
   const st = (await stateRef.get()).data() || {};
   const lockSig = String(locked.size) + ':' + (bonusOpen ? 0 : 1) + ':' + SHARDS;
   const full = !st.lastFull || st.lockSig !== lockSig || now - st.lastFull > FULL_EVERY_MS;
@@ -221,7 +223,11 @@ async function syncShards(list, locked) {
   const pruned = Object.keys(pub.shardVer || {}).some((k) => !(k in ver));
   if (pruned) b.update(pubRef, { shardVer: ver });
   else if (n) b.set(pubRef, { shardVer: ver }, { merge: true });
-  b.set(stateRef, { lastScan: scanStart, ...(full ? { lastFull: now, lockSig } : {}) }, { merge: true });
+  // Eenmalig: oude bundels van de 32-indeling verwijderen (oude foto's niet meer leesbaar)
+  if (full && st.cleanedShards !== SHARDS) {
+    for (let i = SHARDS; i < 32; i++) { b.delete(db.doc('public/s' + i)); b.delete(db.doc('public/f' + i)); }
+  }
+  b.set(stateRef, { lastScan: scanStart, ...(full ? { lastFull: now, lockSig, cleanedShards: SHARDS } : {}) }, { merge: true });
   await b.commit();
   log(full ? 'volledig opgebouwd:' : 'profielen bijgewerkt:', uidsAll.length, 'deelnemers,', n, 'bundels vernieuwd');
 }
@@ -231,10 +237,24 @@ let lastErr = null;
 for (let i = 0; i < ROUNDS_PER_RUN; i++) {
   const t0 = Date.now();
   try {
-    const list = await syncMatches();
+    let list;
+    try { list = await syncMatches(); lastErr = null; }
+    catch (e) {
+      // Wikipedia (of de transactie) faalt: met de opgeslagen lijst toch op tijd op slot zetten.
+      // Op slot zetten heeft alleen de klok nodig, geen Wikipedia.
+      console.error('wedstrijden niet bijgewerkt:', e.message || e);
+      const cur = (await pubRef.get()).data() || {};
+      if (!Array.isArray(cur.list) || !cur.list.length) throw e;
+      list = cur.list;
+      const msg = String(e.message || e).slice(0, 200);
+      const upd = {};
+      if (msg !== lastErr) { lastErr = msg; upd.err = msg; upd.errAt = Date.now(); }
+      // Teken van leven, zodat de apps niet na 3 uur naar de dure noodmodus gaan
+      if (Date.now() - Number(cur.syncAt || 0) > HEARTBEAT_MS) upd.syncAt = Date.now();
+      if (Object.keys(upd).length) await pubRef.set(upd, { merge: true });
+    }
     const locked = await syncLocked(list);
     await syncShards(list, locked);
-    lastErr = null;
   } catch (e) {
     console.error('fout:', e.message || e);
     // Alleen schrijven als de fout anders is (elke schrijfactie kost alle open apps een leesbeurt)
