@@ -20,6 +20,7 @@ jobs:
           node-version: 20
       - run: npm install --no-audit --no-fund
       - run: node sync.mjs
+        timeout-minutes: 27
         env:
           ROUNDS: 25
           FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
@@ -31,5 +32,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$(date -u +%Y%m%d)" -lt 20270106 ]; then
-            gh workflow run sync.yml --ref main --repo "$GITHUB_REPOSITORY"
+            for i in 1 2 3; do gh workflow run sync.yml --ref main --repo "$GITHUB_REPOSITORY" && break; sleep 10; done
           fi
