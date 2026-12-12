@@ -28,7 +28,8 @@ const lockRef = db.doc('settings/locked');
 
 const shardOf = (uid) => { let h = 0; for (const c of uid) h = (h * 31 + c.charCodeAt(0)) >>> 0; return 's' + (h % SHARDS); };
 const startMs = (m) => { const t = Date.parse(m.start); return Number.isFinite(t) ? t : Infinity; };
-const isLocked = (m, now) => m.status !== 'upcoming' || now >= startMs(m);
+// Slot op de verwachte starttijd (expStarts uit de app); zonder die functie op de sessiestart
+const isLocked = (m, now, exp) => m.status !== 'upcoming' || now >= ((exp && exp[m.id]) ?? startMs(m));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
@@ -115,7 +116,8 @@ async function syncLocked(list) {
   const have = (snap.exists ? snap.data().ids || [] : []).slice().sort();
   // Wat eenmaal dicht is, blijft dicht (ook als iemand op Wikipedia een tijd verschuift)
   const ids = new Set(list.map((m) => m.id));
-  const want = [...new Set([...have.filter((id) => ids.has(id)), ...list.filter((m) => isLocked(m, now)).map((m) => m.id)])].sort();
+  const exp = api.expStarts ? api.expStarts(list, now) : null;
+  const want = [...new Set([...have.filter((id) => ids.has(id)), ...list.filter((m) => isLocked(m, now, exp)).map((m) => m.id)])].sort();
   if (JSON.stringify(have) !== JSON.stringify(want)) {
     await lockRef.set({ ids: want });
     await pubRef.set({ locked: want }, { merge: true });
