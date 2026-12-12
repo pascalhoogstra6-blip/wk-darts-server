@@ -103,6 +103,7 @@ const outcome = (a, b) => (a > b ? 1 : b > a ? 2 : 0);
 // de wedstrijden van een sessie worden op nummer na elkaar gespeeld. Schuift mee met de echte loop:
 // vorige klaar → volgende begint nu (op slot); vorige bezig → einde geschat uit de setstand.
 const EXP_SET_MS = 12 * 60000, EXP_GAP_MS = 5 * 60000;
+const LOCK_MARGIN_MS = 15 * 60000; // invullen kan tot een kwartier voor de verwachte start
 function expStarts(list, now) {
   const groups = {}, out = {};
   for (const m of list) { const t = startMs(m); if (Number.isFinite(t)) (groups[t] = groups[t] || []).push(m); }
