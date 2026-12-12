@@ -20,5 +20,6 @@ export async function loadShared(source) {
   if (parts.length < 6) throw new Error('Gedeelde code niet gevonden in app.js (' + parts.length + ' blokken)');
   const names = ['ROUNDS', 'WIKI_PAGE', 'WIKI_START_YEAR', 'parseWikiSchedule', 'parseWikiBracket', 'wikiToMatch', 'computeSync', 'slug', 'nkey', 'firstTo', 'startMs', 'roundInfo'];
   // eslint-disable-next-line no-new-func
-  return new Function(parts.join('\n') + `\nreturn { ${names.join(', ')} };`)();
+  // expStarts is nieuwer: ontbreekt hij (oude reservekopie), dan null in plaats van een fout
+  return new Function(parts.join('\n') + `\nreturn { ${names.join(', ')}, expStarts: typeof expStarts === 'function' ? expStarts : null };`)();
 }
