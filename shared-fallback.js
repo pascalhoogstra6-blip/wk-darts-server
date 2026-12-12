@@ -77,16 +77,16 @@ function parseWikiSchedule(text, startYear) {
     const p1 = wikiName(cells[k]), p2 = wikiName(cells[k + 2]);
     if (!p1 || !p2 || /winner|loser|tbd|tba|^\?/i.test(p1 + ' ' + p2)) continue;
     const score = wikiPair(cells[k + 1]);
-    let w1 = 0, w2 = 0, played = 0;
+    let w1 = 0, w2 = 0, played = 0, legs = null;
     for (const c of cells.slice(k + 3)) {
       const p = wikiPair(c);
       if (!p) continue;
       played++;
-      // Alleen een afgeronde set telt (first to 3 legs); een lopende set niet
-      if (p[0] !== p[1] && Math.max(p[0], p[1]) >= 3) { if (p[0] > p[1]) w1++; else w2++; }
+      // Alleen een afgeronde set telt (first to 3 legs); een lopende set niet (die legs tonen we apart)
+      if (p[0] !== p[1] && Math.max(p[0], p[1]) >= 3) { if (p[0] > p[1]) w1++; else w2++; legs = null; } else legs = p;
     }
     const start = new Date(Date.UTC(day.y, day.m, day.d, time.h, time.mi)).toISOString();
-    out.push({ no, roundKey: round, p1, p2, start, score, sets: [w1, w2], played, bold1: wikiBold(cells[k]), bold2: wikiBold(cells[k + 2]) });
+    out.push({ no, roundKey: round, p1, p2, start, score, sets: [w1, w2], played, legs, bold1: wikiBold(cells[k]), bold2: wikiBold(cells[k + 2]) });
   }
   return out;
 }
@@ -99,6 +99,35 @@ const roundOrder = (key) => { const i = ROUNDS.findIndex((r) => r.key === key); 
 const firstTo = (m) => Math.ceil((Number(m.bestOf) || 5) / 2);
 const startMs = (m) => { const t = Date.parse(m.start); return Number.isFinite(t) ? t : Infinity; };
 const outcome = (a, b) => (a > b ? 1 : b > a ? 2 : 0);
+// Verwachte starttijd per wedstrijd (app én server: slot en aftelklok). Wikipedia geeft alleen de sessiestart;
+// de wedstrijden van een sessie worden op nummer na elkaar gespeeld. Schuift mee met de echte loop:
+// vorige klaar → volgende begint nu (op slot); vorige bezig → einde geschat uit de setstand.
+const EXP_SET_MS = 12 * 60000, EXP_GAP_MS = 5 * 60000;
+function expStarts(list, now) {
+  const groups = {}, out = {};
+  for (const m of list) { const t = startMs(m); if (Number.isFinite(t)) (groups[t] = groups[t] || []).push(m); }
+  for (const [tk, g] of Object.entries(groups)) {
+    const t = Number(tk);
+    g.sort((a, b) => (Number(a.order) || 999) - (Number(b.order) || 999));
+    let cursor = t;
+    g.forEach((m, i) => {
+      const exp = i === 0 ? t : cursor;
+      out[m.id] = exp;
+      const bo = Number(m.bestOf) || 5, ft = Math.ceil(bo / 2);
+      const s1 = Number(m.s1) || 0, s2 = Number(m.s2) || 0;
+      const end = exp + bo * EXP_SET_MS + (i === 0 ? EXP_GAP_MS : 0);
+      const done = m.status === 'finished' || (m.status === 'live' && s1 !== s2 && Math.max(s1, s2) >= ft);
+      if (done) {
+        const pf = m.pendingFin && Number(m.pendingFin.at);
+        cursor = Number.isFinite(pf) && pf > exp ? pf : Math.min(end, now);
+      } else if (m.status === 'live') {
+        const hi = Math.max(s1, s2), lo = Math.min(s1, s2);
+        cursor = Math.max(end, now + Math.max(1, (ft - hi) + (ft - lo) / 2) * EXP_SET_MS);
+      } else cursor = end;
+    });
+  }
+  return out;
+}
 //</srv>
 //<srv>
 // Naamsleutel voor vergelijken (niet voor document-id's): Białecki = Bialecki, aliassen samen
